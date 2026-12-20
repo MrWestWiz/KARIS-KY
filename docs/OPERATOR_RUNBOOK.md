@@ -551,6 +551,154 @@ deployment.
 8. Attempt settle → succeeds (assuming maturity and other preconditions met)
 ```
 
+## Anomaly Breaker Alert and Resume
+
+### Overview
+
+The **token anomaly breaker** is an automatic operational pause triggered when a funding token exhibits repeated transfer failures. If a token is broken (rebasing, fee-on-transfer, inconsistent balance arithmetic) or the network is degraded, repeated retry attempts can degrade ledger state. The breaker pauses the escrow after a threshold of anomalies is reached, requiring explicit admin acknowledgment before operations resume.
+
+### Anomaly Types (Error Codes 36–41)
+
+Tracked anomalies are transfer failures that indicate a problematic token or network:
+
+| Error Code | Error Name | Cause |
+|------------|-----------|-------|
+| 36 | `TransferAmountNotPositive` | Caller tried to transfer ≤ 0 amount |
+| 37 | `InsufficientTokenBalanceBeforeTransfer` | Sender balance too low pre-transfer |
+| 38 | `SenderBalanceUnderflow` | Sender balance delta calculation underflowed |
+| 39 | `RecipientBalanceUnderflow` | Recipient balance delta calculation underflowed |
+| 40 | `SenderBalanceDeltaMismatch` | Sender balance decreased by ≠ transfer amount |
+| 41 | `RecipientBalanceDeltaMismatch` | Recipient balance increased by ≠ transfer amount |
+
+Codes 40–41 indicate a non-compliant token (rebasing, fee-on-transfer, or hooks). Codes 37–39 may indicate insufficient balance or overflow issues.
+
+### Threshold and Window
+
+- **Threshold:** `TOKEN_ANOMALY_THRESHOLD = 3` anomalies
+- **Window:** `TOKEN_ANOMALY_WINDOW_LEDGERS = 3600` ledgers (~1 hour at 1 ledger/second)
+
+When the third anomaly is recorded within this 1-hour window for a single funding token, the escrow is **immediately auto-paused** and event `TokenAnomalyBreakerTripped` is emitted.
+
+### Event Structure
+
+```rust
+#[contractevent]
+pub struct TokenAnomalyBreakerTripped {
+    #[topic]
+    pub name: Symbol,                    // "tok_brk"
+    #[topic]
+    pub invoice_id: Symbol,              // invoice id
+    #[topic]
+    pub token: Address,                  // problematic token address
+    pub error_code: u32,                 // the error (36–41) that triggered
+    pub anomaly_count: u32,              // count in window
+    pub threshold: u32,                  // threshold (3)
+    pub tripped_at_ledger: u32,          // ledger sequence of breach
+}
+```
+
+### Operational Flow
+
+#### 1. Alert and Investigation
+
+**Alerting hook** (`backend/health-alerts.js`):
+```javascript
+const hook = createEscrowHealthAlert({
+  webhookUrl: process.env.ANOMALY_BREAKER_WEBHOOK_URL,
+});
+
+// Triggered on TokenAnomalyBreakerTripped event
+await hook({ warning_type: 'token_anomaly_breaker_tripped', token: '...', error_code: 40, ... });
+```
+
+**On-call team receives alert with:**
+- Invoice ID
+- Token address (verify it's legitimate)
+- Error code (verify token compliance)
+- Anomaly count and threshold
+
+**Investigation checklist:**
+- [ ] Is the token address in the governance allowlist?
+- [ ] Has the token contract been upgraded recently?
+- [ ] Is there network degradation or Soroban host issues?
+- [ ] Are other escrows using this token affected?
+
+#### 2. Assessment and Response
+
+**If token is broken (error codes 40–41, repeatedly):**
+- Do not resume; escalate to governance
+- Create new escrow with compliant token
+- Mark old escrow as "paused pending replacement"
+
+**If token is legitimate but transient issue (error codes 37–39, single spike):**
+- Wait for root cause (network, Soroban host)
+- Verify error rate returns to zero
+- Admin resumes after 30 minutes of no new anomalies
+
+**If false positive (network blip resolved):**
+- Wait for window expiry (~1 hour) or manually resume immediately
+
+#### 3. Manual Resume
+
+**Admin resumes the escrow:**
+```bash
+# Via SDK
+await client.set_escrow_paused(false, { admin_key });
+
+# Via Stellar CLI
+stellar contract invoke \
+  --contract-id <escrow-addr> \
+  --fn set_escrow_paused \
+  --auth admin \
+  -- false
+```
+
+**After resume:**
+- Mutations (`fund`, `settle`, `withdraw`, etc.) are unblocked
+- Anomaly counter continues tracking; a new breach is possible if issues persist
+- Event `EscrowPaused { paused: 0 }` is emitted for audit trail
+
+### Runbook: Token Replacement (Governance Path)
+
+If a token is confirmed broken:
+
+1. **Vote to remove from allowlist** (governance proposal)
+2. **Archive paused escrow** (admin calls `archive_escrow()` after all investors are made whole)
+3. **Create replacement escrow** with new compliant token
+4. **Notify investors** of new invoice id / escrow address
+5. **Monitor:** both old and new escrow for settle/claim events
+
+### Automation: Health Alerts Backend
+
+**File:** `backend/health-alerts.js`
+
+**Integration:**
+```javascript
+const { createEscrowHealthAlert } = require('./health-alerts.js');
+
+const anomalyBreakerAlert = createEscrowHealthAlert({
+  webhookUrl: process.env.ANOMALY_BREAKER_WEBHOOK_URL,
+  logger: pino.child({ module: 'anomaly-breaker' }),
+});
+
+// In event listener:
+if (event.name === 'TokenAnomalyBreakerTripped') {
+  await anomalyBreakerAlert({
+    invoice_id: event.invoice_id,
+    token: event.token,
+    error_code: event.error_code,
+    anomaly_count: event.anomaly_count,
+    threshold: event.threshold,
+    tripped_at_ledger: event.tripped_at_ledger,
+  });
+  
+  // Notify Slack / PagerDuty
+  await notifyOncall(
+    `🚨 Token Anomaly Breaker Tripped: ${event.invoice_id} (token: ${event.token}, error: ${event.error_code})`
+  );
+}
+```
+
 ### Monitoring and alerting
 
 Operators should set up alerts for:
@@ -564,6 +712,8 @@ Operators should set up alerts for:
   legal hold is cleared, ensure the pause is either manually resolved or allowed
   to expire; do not leave a paused escrow in production without active
   governance review.
+- **Token anomaly breaker trips:** alert on `TokenAnomalyBreakerTripped` events;
+  escalate to on-call team with token allowlist verification and runbook link.
 
 See [`docs/DEPLOYER_SECURITY.md`](DEPLOYER_SECURITY.md) §3.1 for event
 monitoring setup.

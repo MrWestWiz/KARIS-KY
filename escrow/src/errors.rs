@@ -288,6 +288,12 @@ pub enum EscrowError {
     /// [`LiquifactEscrow::archive_escrow`] blocked by unclaimed investor payouts.
     /// All investors must claim before archiving a settled escrow.
     ArchiveBlockedByUnclaimedPayouts = 215,
+
+    /// Token transfer anomaly threshold breached; escrow auto-paused.
+    /// Multiple anomalies (codes 37–41) from a single token have been recorded within
+    /// the ledger window; the escrow is now paused pending operator investigation.
+    /// See [`DataKey::TokenAnomalyBreakerTripped`] and ADR-006.
+    TokenAnomalyBreakerTripped = 216,
 }
 
 #[inline(always)]

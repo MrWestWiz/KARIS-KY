@@ -151,6 +151,12 @@ pub enum DataKey {
     /// **Fee basis:** Deducted from the gross coupon (yield), **never** from principal.
     /// **Application point:** [`LiquifactEscrow::settle`] — transferred to treasury after settlement.
     FeePercentage,
+    /// Anomaly counter state for token transfer errors (codes 36–41).
+    /// Tracks the count of transfer failures within a rolling ledger window per token.
+    /// When the threshold is breached, the escrow is auto-paused and this event is emitted.
+    /// Absent ⇒ no anomalies recorded. Stored as [`TokenAnomalyCounter`].
+    /// See ADR-006 and [`crate::external_calls::check_and_record_transfer_anomaly`].
+    TokenAnomalyBreakerTripped,
 }
 
 pub(crate) struct PerInvestorStorage<'a> {

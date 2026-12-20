@@ -887,6 +887,39 @@ pub struct ContractUpgraded {
     pub new_wasm_hash: BytesN<32>,
 }
 
+/// Emitted when a token transfer anomaly threshold is reached and the escrow
+/// is automatically paused to prevent repeated retry loops with a misbehaving token.
+///
+/// Anomalies tracked: error codes 36–41 (transfer amount validation, balance checks,
+/// delta mismatches). Multiple anomalies from the same funding token within the
+/// configured ledger window trigger this event and [`EscrowError::TokenAnomalyBreakerTripped`].
+///
+/// # Fields
+/// - `name`: Hardcoded symbol (e.g., `token_breaker`).
+/// - `invoice_id`: Symbol representation of the invoice.
+/// - `token`: Address of the offending funding token.
+/// - `error_code`: The transfer error code (36–41) that triggered the threshold.
+/// - `anomaly_count`: Number of anomalies recorded for this token within the window.
+/// - `threshold`: The configured anomaly threshold that was breached.
+/// - `tripped_at_ledger`: Ledger sequence when the breaker tripped.
+#[contractevent]
+pub struct TokenAnomalyBreakerTripped {
+    #[topic]
+    pub name: Symbol,
+    #[topic]
+    pub invoice_id: Symbol,
+    #[topic]
+    pub token: Address,
+    /// The error code (36–41) that triggered this breach.
+    pub error_code: u32,
+    /// Count of anomalies observed for this token within the window.
+    pub anomaly_count: u32,
+    /// The configured anomaly threshold.
+    pub threshold: u32,
+    /// Ledger sequence when the breaker tripped.
+    pub tripped_at_ledger: u32,
+}
+
 #[contractevent]
 pub struct EscrowCloned {
     #[topic]

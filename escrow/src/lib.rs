@@ -406,6 +406,27 @@ pub const MAX_DISPUTE_PAUSE_DURATION_SECS: u64 = 14 * 24 * 60 * 60; // 1,209,600
 /// Maximum UTF-8 byte length for the invoice `String` at init (matches Soroban [`Symbol`] max).
 pub const MAX_INVOICE_ID_STRING_LEN: u32 = 32;
 
+/// Token transfer anomaly threshold: auto-pause escrow after this many anomalies.
+///
+/// Anomalies are error codes 36–41 (transfer amount validation, balance checks, delta mismatches).
+/// When a single funding token generates this many transfer failures within the rolling window,
+/// the escrow is auto-paused and [`TokenAnomalyBreakerTripped`] is emitted to alert operators.
+/// A paused escrow cannot execute mutations; the admin must acknowledge and manually resume.
+///
+/// Set to a small value (3–5) to catch misbehaving tokens quickly without blocking legitimate
+/// retry scenarios (network hiccups, temporary balance issues).
+pub const TOKEN_ANOMALY_THRESHOLD: u32 = 3;
+
+/// Token transfer anomaly window in ledgers.
+///
+/// Anomaly counts are tracked within a rolling window. Once the window expires (oldest anomaly
+/// ledger becomes older than this window), the counter is reset for the next rolling window.
+/// This prevents isolated old failures from contributing to new threshold calculations.
+///
+/// Set to ~1 hour of ledgers (3600 ledgers at 1 ledger/sec) to allow operations time to respond
+/// to alerts without accumulating errors from long-ago transient failures.
+pub const TOKEN_ANOMALY_WINDOW_LEDGERS: u32 = 3600;
+
 /// Minimum instance storage TTL extension horizon for time-sensitive escrow entries.
 ///
 /// `bump_ttl` extends instance-storage entries to avoid rent/archival edge cases when
@@ -1566,6 +1587,22 @@ pub struct UpgradeCompatibilityReport {
     pub reason: String,
     /// Current on-chain schema version (for reference).
     pub current_schema: u32,
+}
+
+/// Token transfer anomaly counter state, tracking repeated failures with a funding token.
+///
+/// Anomalies are error codes 36–41 (transfer amount validation, balance checks, delta mismatches).
+/// When the count reaches the configured [`TOKEN_ANOMALY_THRESHOLD`] within the rolling
+/// ledger window, the escrow is auto-paused and [`TokenAnomalyBreakerTripped`] is emitted.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TokenAnomalyCounter {
+    /// Number of distinct anomaly events recorded for this token within the window.
+    pub count: u32,
+    /// Ledger sequence when the first anomaly in this window was recorded.
+    pub window_start_ledger: u32,
+    /// Last recorded anomaly error code (for diagnostics).
+    pub last_error_code: u32,
 }
 
 /// Diagnostic information for contract errors, emitted alongside error returns.

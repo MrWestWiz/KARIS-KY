@@ -69,6 +69,105 @@
 use crate::{ensure, fail, EscrowError};
 use soroban_sdk::{token::TokenClient, Address, Env, MuxedAddress, Symbol};
 
+/// Record a token transfer anomaly and check if threshold is breached.
+///
+/// Anomalies are error codes 36–41 (transfer amount validation, balance checks, delta mismatches).
+/// When this count reaches [`TOKEN_ANOMALY_THRESHOLD`] within the rolling [`TOKEN_ANOMALY_WINDOW_LEDGERS`]
+/// window, the escrow is auto-paused and [`TokenAnomalyBreakerTripped`] event is emitted.
+///
+/// # Parameters
+///
+/// * `env` - The Soroban environment
+/// * `token_addr` - Address of the token that failed
+/// * `error_code` - The error code (36–41) for this anomaly
+///
+/// # Returns
+///
+/// `true` if the anomaly threshold was just breached and escrow auto-paused; `false` otherwise.
+///
+/// # Panics
+///
+/// If anomaly tracking or escrow pause operations fail.
+pub fn check_and_record_transfer_anomaly(
+    env: &Env,
+    token_addr: &Address,
+    error_code: u32,
+) -> bool {
+    use crate::{
+        DataKey, InvoiceEscrow, TokenAnomalyCounter, TOKEN_ANOMALY_THRESHOLD,
+        TOKEN_ANOMALY_WINDOW_LEDGERS, TokenAnomalyBreakerTripped, symbol_short,
+    };
+
+    // Only errors 36–41 are tracked as anomalies
+    if error_code < 36 || error_code > 41 {
+        return false;
+    }
+
+    // Load escrow and get current ledger sequence
+    let escrow: InvoiceEscrow = env
+        .storage()
+        .instance()
+        .get(&DataKey::Escrow)
+        .unwrap_or_else(|| fail(env, EscrowError::EscrowNotInitialized));
+
+    let current_ledger = env.ledger().sequence();
+
+    // Get or initialize the anomaly counter for this token
+    let key = DataKey::TokenAnomalyBreakerTripped;
+    let mut counter: TokenAnomalyCounter = env
+        .storage()
+        .instance()
+        .get(&key)
+        .unwrap_or_else(|| TokenAnomalyCounter {
+            count: 0,
+            window_start_ledger: current_ledger,
+            last_error_code: 0,
+        });
+
+    // Check if we're still within the window
+    let window_expired = current_ledger
+        .saturating_sub(counter.window_start_ledger)
+        > TOKEN_ANOMALY_WINDOW_LEDGERS;
+
+    if window_expired {
+        // Reset counter for new window
+        counter.count = 1;
+        counter.window_start_ledger = current_ledger;
+    } else {
+        // Still in window, increment
+        counter.count = counter.count.saturating_add(1);
+    }
+
+    counter.last_error_code = error_code;
+    env.storage().instance().set(&key, &counter);
+
+    // Check if threshold breached
+    let threshold_breached = counter.count >= TOKEN_ANOMALY_THRESHOLD;
+
+    if threshold_breached {
+        // Auto-pause the escrow
+        env.storage()
+            .instance()
+            .set(&DataKey::EscrowPaused, &true);
+
+        // Emit anomaly breaker tripped event
+        TokenAnomalyBreakerTripped {
+            name: symbol_short!("tok_brk"),
+            invoice_id: escrow.invoice_id,
+            token: token_addr.clone(),
+            error_code,
+            anomaly_count: counter.count,
+            threshold: TOKEN_ANOMALY_THRESHOLD,
+            tripped_at_ledger: current_ledger,
+        }
+        .publish(env);
+
+        return true;
+    }
+
+    false
+}
+
 /// Attempt to register this escrow with the configured registry.
 ///
 /// Registry integration is deliberately best-effort: a missing or failing registry must not
@@ -86,6 +185,9 @@ pub fn register_escrow_with_registry(
     )
 }
 
+
+
+
 /// Transfer `amount` of `token_addr` from `from` (typically this escrow contract) to `treasury`,
 /// then verify SEP-41-style conservation: sender decreases and recipient increases by exactly
 /// `amount`.
@@ -101,6 +203,14 @@ pub fn register_escrow_with_registry(
 /// - Rebasing/malicious tokens (recipient delta != amount)
 /// - Balance manipulation or integration bugs
 /// - Zero-amount transfers that might succeed on non-standard tokens
+///
+/// ## Anomaly tracking and auto-pause
+///
+/// If a transfer fails with error codes 36–41 (transfer amount validation, balance checks,
+/// delta mismatches), the anomaly is recorded per funding token. When [`TOKEN_ANOMALY_THRESHOLD`]
+/// anomalies occur within [`TOKEN_ANOMALY_WINDOW_LEDGERS`] ledgers, the escrow is automatically
+/// paused and [`TokenAnomalyBreakerTripped`] is emitted to alert operators. This prevents
+/// a misbehaving token from being retried into an inconsistent ledger state.
 ///
 /// # Zero-amount short-circuit
 ///
@@ -121,6 +231,7 @@ pub fn register_escrow_with_registry(
 ///
 /// Emits typed [`EscrowError`] codes if `amount` is not positive, sender balance is insufficient,
 /// balance deltas do not equal `amount`, or balance delta calculation underflows.
+/// When an error occurs, it is recorded as a transfer anomaly and may trigger auto-pause.
 ///
 /// # Security Considerations
 ///
@@ -143,16 +254,19 @@ pub fn transfer_funding_token_with_balance_checks(
     // Guard against zero-amount transfers before invoking the token contract.
     // This prevents a non-standard token from accepting a zero transfer and having
     // both balance deltas be zero, which would pass the downstream delta checks.
-    ensure(env, amount > 0, EscrowError::TransferAmountNotPositive);
+    if amount <= 0 {
+        check_and_record_transfer_anomaly(env, token_addr, EscrowError::TransferAmountNotPositive as u32);
+        fail(env, EscrowError::TransferAmountNotPositive);
+    }
     
     let token = TokenClient::new(env, token_addr);
     let from_before = token.balance(from);
     let treasury_before = token.balance(treasury);
-    ensure(
-        env,
-        from_before >= amount,
-        EscrowError::InsufficientTokenBalanceBeforeTransfer,
-    );
+    
+    if from_before < amount {
+        check_and_record_transfer_anomaly(env, token_addr, EscrowError::InsufficientTokenBalanceBeforeTransfer as u32);
+        fail(env, EscrowError::InsufficientTokenBalanceBeforeTransfer);
+    }
 
     token.transfer(from, MuxedAddress::from(treasury.clone()), &amount);
 
@@ -161,19 +275,24 @@ pub fn transfer_funding_token_with_balance_checks(
 
     let spent = from_before
         .checked_sub(from_after)
-        .unwrap_or_else(|| fail(env, EscrowError::SenderBalanceUnderflow));
+        .unwrap_or_else(|| {
+            check_and_record_transfer_anomaly(env, token_addr, EscrowError::SenderBalanceUnderflow as u32);
+            fail(env, EscrowError::SenderBalanceUnderflow)
+        });
     let received = treasury_after
         .checked_sub(treasury_before)
-        .unwrap_or_else(|| fail(env, EscrowError::RecipientBalanceUnderflow));
+        .unwrap_or_else(|| {
+            check_and_record_transfer_anomaly(env, token_addr, EscrowError::RecipientBalanceUnderflow as u32);
+            fail(env, EscrowError::RecipientBalanceUnderflow)
+        });
 
-    ensure(
-        env,
-        spent == amount,
-        EscrowError::SenderBalanceDeltaMismatch,
-    );
-    ensure(
-        env,
-        received == amount,
-        EscrowError::RecipientBalanceDeltaMismatch,
-    );
+    if spent != amount {
+        check_and_record_transfer_anomaly(env, token_addr, EscrowError::SenderBalanceDeltaMismatch as u32);
+        fail(env, EscrowError::SenderBalanceDeltaMismatch);
+    }
+    
+    if received != amount {
+        check_and_record_transfer_anomaly(env, token_addr, EscrowError::RecipientBalanceDeltaMismatch as u32);
+        fail(env, EscrowError::RecipientBalanceDeltaMismatch);
+    }
 }

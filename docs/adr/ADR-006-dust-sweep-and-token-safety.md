@@ -87,3 +87,87 @@ Balance-delta invariant tests live in `escrow/src/tests/external_calls_mocked.rs
 | `test_balance_delta_invariants_with_multiple_recipients` | Two sequential transfers | Passes |
 
 **Core invariant:** value is always conserved exactly, or the call panics. There is no partial-credit success path.
+
+## Token Anomaly Breaker (Auto-Pause on Repeated Failures)
+
+### Motivation
+
+Custody contracts require operational resilience when a token misbehaves or when transient issues occur. If a token is broken (rebasing, fee-on-transfer, inconsistent balance arithmetic), repeatedly retrying transfers while awaiting operator intervention can lead to:
+
+- Inconsistent ledger state (escrow's `funded_amount` vs. actual token balance diverges)
+- Investor fund locks (money in contract but can't be recovered due to broken settlement path)
+- Repeated panic-on-transfer cycles wasting operator time
+
+### Design
+
+An anomaly counter tracks transfer failures (codes 36–41) **per funding token** within a rolling ledger window:
+
+**Thresholds and windows:**
+- `TOKEN_ANOMALY_THRESHOLD = 3` anomalies
+- `TOKEN_ANOMALY_WINDOW_LEDGERS = 3600` (~1 hour at 1 ledger/second)
+
+**When a transfer fails with error codes 36–41:**
+1. Increment the anomaly counter for that token (or reset if window expired)
+2. If count reaches threshold, **immediately auto-pause the escrow** via `EscrowPaused` state
+3. Emit `TokenAnomalyBreakerTripped` event with:
+   - `token`: offending token address
+   - `error_code`: the specific error (e.g., delta mismatch)
+   - `anomaly_count`: how many anomalies in this window
+   - `threshold`: configured threshold
+   - `tripped_at_ledger`: ledger sequence when paused
+
+**Post-breach:**
+- **Mutations blocked:** `fund`, `settle`, `withdraw`, `claim`, `refund`, etc. all fail when paused
+- **Reads allowed:** `get_escrow()`, `get_investor_contribution()`, event replay all work
+- **Resume requires admin:** `set_escrow_paused(false)` unblocks mutations
+
+### Operational Runbook
+
+See [`docs/OPERATOR_RUNBOOK.md` § Anomaly Breaker Alert and Resume](#anomaly-breaker-alert-and-resume).
+
+**High-level flow:**
+1. `TokenAnomalyBreakerTripped` event emitted → operator alerting hook notifies on-call team
+2. Operator verifies token contract (is it compromised? is network degraded?)
+3. If token is excluded from allowlist:
+   - Admin can safely resume and try alternative token
+4. If token is legitimate but suffering transient issues:
+   - Operator waits for root cause, then resumes after verification
+5. If token is broken:
+   - Governance votes to exclude it; new escrow created with trusted token
+
+### Test Coverage (New)
+
+| Test name | What it checks | Expected result |
+|-----------|---------------|-----------------|
+| `test_anomaly_breaker_no_pause_on_success` | Successful transfers don't trigger | No pause |
+| `test_anomaly_breaker_auto_pause_at_threshold` | 3 errors within window → auto-pause | Paused |
+| `test_anomaly_paused_escrow_blocks_mutations` | Paused escrow rejects fund/settle/etc. | Blocked mutations |
+| `test_anomaly_paused_escrow_admin_resume` | Admin resumes after pause | Mutations allowed again |
+| `test_anomaly_window_reset_after_expiry` | Window expires → counter resets | Count reset |
+| `test_anomaly_breaker_event_emission` | Event emitted exactly once per breach | Event verified |
+
+### Constants
+
+```rust
+/// When this many transfer anomalies occur within the window, auto-pause.
+pub const TOKEN_ANOMALY_THRESHOLD: u32 = 3;
+
+/// Rolling window in ledgers; anomalies older than this don't count.
+pub const TOKEN_ANOMALY_WINDOW_LEDGERS: u32 = 3600;  // ~1 hour
+```
+
+### Storage
+
+```rust
+// New DataKey variant (additive):
+DataKey::TokenAnomalyBreakerTripped
+
+// New struct:
+pub struct TokenAnomalyCounter {
+    pub count: u32,
+    pub window_start_ledger: u32,
+    pub last_error_code: u32,
+}
+```
+
+All anomaly tracking is **additive** (new keys, no layout changes to existing types), so it is backward-compatible per ADR-007.
