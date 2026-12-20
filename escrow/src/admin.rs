@@ -270,9 +270,21 @@ impl LiquifactEscrow {
             EscrowError::EscrowIsPaused,
         );
         ensure(&env, amount > 0, EscrowError::SweepAmountNotPositive);
+
+        // Compute decimals-aware ceiling: use the cached decimals when available, then
+        // take the smaller of the policy ceiling and the absolute backstop.
+        let cache: Option<crate::TokenMetadataCache> = env
+            .storage()
+            .instance()
+            .get(&DataKey::TokenMetadataCache);
+        let effective_max = match cache {
+            Some(c) => crate::constants::dust_sweep_ceiling_for_decimals(c.decimals),
+            None => MAX_DUST_SWEEP_AMOUNT,
+        };
+
         ensure(
             &env,
-            amount <= MAX_DUST_SWEEP_AMOUNT,
+            amount <= effective_max,
             EscrowError::SweepAmountExceedsMax,
         );
 

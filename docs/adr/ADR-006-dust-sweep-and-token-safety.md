@@ -2,6 +2,118 @@
 
 **Status:** Accepted  
 **Date:** 2026-03-28  
+**Updated:** 2026-05-28 — liability floor invariant; 2026-12 — decimals-aware ceiling (#1041)  
+**Refs:** `escrow/src/lib.rs` — `sweep_terminal_dust`, `refund`, `DataKey::FundingToken`, `DataKey::Treasury`, `DataKey::DistributedPrincipal`; `escrow/src/external_calls.rs` — `transfer_funding_token_with_balance_checks`; `escrow/src/constants.rs` — `MAX_DUST_SWEEP_AMOUNT`, `DUST_SWEEP_POLICY_PERMILLE`, `dust_sweep_ceiling_for_decimals`
+
+---
+
+## Context
+
+After settlement or withdrawal, small residual token balances (rounding dust, stray transfers) may remain in the contract. A recovery path is needed that cannot be abused to drain live principal.
+
+The original design relied on off-chain reconciliation to ensure sweeps only touched true dust. This left an on-chain gap: nothing prevented the treasury from sweeping tokens that were still owed to unredeemed investors in a cancelled escrow.
+
+A second gap was identified later (issue #1041): `MAX_DUST_SWEEP_AMOUNT` is a raw integer constant that ignores the funding token's decimals. The same 100 000 000 base-unit ceiling means 10 USDC for a 7-decimal token but 100 000 000 whole tokens for a 0-decimal asset, making the bound either trivially restrictive or dangerously loose depending on the asset.
+
+## Decision
+
+`sweep_terminal_dust(amount)` transfers `min(amount, balance, effective_ceiling)` of the bound funding token to the immutable treasury address. Guards:
+
+1. `status` must be `2` (settled), `3` (withdrawn), or `4` (cancelled) — open/funded escrows are rejected.
+2. `amount <= effective_ceiling` — where `effective_ceiling` is computed from cached token decimals (see below).
+3. Legal hold blocks the sweep.
+4. Treasury auth required.
+5. **Liability floor:** the sweep is rejected if it would reduce the contract balance below outstanding investor liabilities (cancelled-state only).
+
+### Decimals-aware ceiling (issue #1041)
+
+The effective ceiling is computed at sweep time from the `TokenMetadataCache` (populated at `init` and updatable via `revalidate_token_cache`):
+
+```text
+scaled_unit       = 10 ^ decimals
+policy_ceiling    = scaled_unit / DUST_SWEEP_POLICY_PERMILLE   (1 000, integer division)
+effective_ceiling = min(policy_ceiling, MAX_DUST_SWEEP_AMOUNT)
+```
+
+**Numeric examples:**
+
+| Token | Decimals | scaled_unit | policy_ceiling | effective_ceiling |
+|---|---|---|---|---|
+| Stellar USDC | 7 | 10 000 000 | 10 000 | 10 000 |
+| 6-decimal (EVM-style) | 6 | 1 000 000 | 1 000 | 1 000 |
+| 12-decimal (high-precision) | 12 | 1 000 000 000 000 | 1 000 000 000 | 100 000 000 (backstop) |
+| 0-decimal asset | 0 | 1 | 0 → backstop | 100 000 000 |
+| 1-decimal asset | 1 | 10 | 0 → backstop | 100 000 000 |
+| Overflow (decimals ≥ 39) | ≥ 39 | overflow → None | backstop | 100 000 000 |
+
+**Hostile-value safety:** very low decimals (0–2) produce a zero result via integer division; the function returns `MAX_DUST_SWEEP_AMOUNT` as a floor. Overflow (`decimals >= 39`) is handled via `i128::checked_pow` returning `None`; the function also returns the backstop. In all cases the effective ceiling is strictly positive and at most `MAX_DUST_SWEEP_AMOUNT`.
+
+**Fallback:** when no `TokenMetadataCache` is stored (escrow deployed before the cache feature), the function uses `MAX_DUST_SWEEP_AMOUNT` directly, preserving backward compatibility with existing deployments.
+
+### Liability floor invariant
+
+The floor only applies in **cancelled (status 4)** escrows, where `refund` is the on-chain redemption path. In settled (2) and withdrawn (3) states, disbursement is off-chain and `distributed_principal` stays `0`, so the floor is not applicable.
+
+```
+outstanding = funded_amount - distributed_principal
+assert balance - sweep_amt >= outstanding   [only when status == 4]
+```
+
+`DataKey::DistributedPrincipal` is a running total incremented atomically by `refund` each time an investor's principal is returned. This makes the invariant computable on-chain without iterating over all investor addresses.
+
+All token transfers go through `external_calls::transfer_funding_token_with_balance_checks`, which:
+- Records sender and recipient balances before the transfer.
+- Calls `token.transfer`.
+- Asserts sender decreased by exactly `amount` and recipient increased by exactly `amount`.
+
+This catches fee-on-transfer tokens and malicious implementations at the host boundary (safe failure via panic).
+
+## Consequences
+
+- Only the configured SEP-41 funding token can be swept; other assets sent to the contract are untouched.
+- The effective sweep ceiling scales with token decimals, preventing the constant from being trivially restrictive for high-decimal tokens or dangerously loose for low-decimal ones.
+- `MAX_DUST_SWEEP_AMOUNT` is now only a backstop; tuning it off-chain is less critical because the decimals-aware policy already adapts to the asset.
+- Existing escrows without a `TokenMetadataCache` (pre-feature deployments) fall back to the old `MAX_DUST_SWEEP_AMOUNT` behaviour unchanged.
+- Soroban does not allow classic EVM-style synchronous reentrancy, but the pre/post balance check still catches non-standard token economics.
+- `DataKey::DistributedPrincipal` is an additive key (absent ⇒ `0`), backward-compatible per ADR-007.
+
+## Rejected alternatives
+
+- **Keep `MAX_DUST_SWEEP_AMOUNT` as the sole ceiling:** leaves the ceiling decimals-unaware and forces off-chain configuration to compensate — the exact problem raised in issue #1041.
+- **Replace `MAX_DUST_SWEEP_AMOUNT` entirely:** removing the absolute backstop makes the ceiling unbounded for extreme decimals (overflow path). The backstop is a necessary safety net.
+- **Store a separate sweep-ceiling key:** adds storage overhead; computing it from the already-cached decimals is cheaper and consistent with the existing cache model.
+- **Unrestricted sweep in any state:** would allow draining live principal as "dust."
+- **Admin auth on sweep instead of treasury:** admin and treasury are separate roles by design; conflating them reduces separation of concerns.
+
+## Test Coverage
+
+Decimals-aware ceiling tests live in `escrow/src/tests/dust_sweep_ceiling.rs`:
+
+| Test name | What it checks | Expected result |
+|-----------|---------------|-----------------|
+| `ceiling_for_7_decimal_token_is_permille_of_unit` | 7-decimal ceiling = 10 000 | Passes |
+| `ceiling_for_typical_stellar_assets` | 6, 4, 12 decimals | Passes |
+| `ceiling_for_zero_decimals_falls_back_to_backstop` | 0 decimals -> backstop | Passes |
+| `ceiling_for_one_decimal_falls_back_to_backstop` | 1 decimal -> backstop | Passes |
+| `ceiling_for_two_decimals_falls_back_to_backstop` | 2 decimals -> backstop | Passes |
+| `ceiling_for_three_decimals_is_one_base_unit` | 3 decimals = 1 base unit | Passes |
+| `ceiling_for_hostile_huge_decimals_falls_back_to_backstop` | decimals 39, u32::MAX | Passes |
+| `ceiling_is_always_at_most_max_dust_sweep_amount` | Property: ceil <= backstop | Passes |
+| `ceiling_is_always_positive` | Property: ceil > 0 | Passes |
+| `sweep_accepted_at_exact_ceiling_7_decimals` | Boundary: sweep == ceiling | Passes |
+| `sweep_rejected_at_ceiling_plus_one_7_decimals` | Boundary: sweep == ceiling+1 | Error 32 |
+| `sweep_accepted_at_exact_ceiling_6_decimals` | Boundary: 6-decimal ceiling | Passes |
+| `sweep_rejected_at_ceiling_plus_one_6_decimals` | Boundary: 6-decimal ceiling+1 | Error 32 |
+| `sweep_ceiling_for_zero_decimals_is_backstop` | 0-decimal backstop sweep | Passes |
+| `sweep_ceiling_for_zero_decimals_rejects_above_backstop` | 0-decimal above backstop | Error 32 |
+| `sweep_ceiling_for_huge_decimals_is_backstop` | 50-decimal backstop sweep | Passes |
+| `sweep_ceiling_for_huge_decimals_rejects_above_backstop` | 50-decimal above backstop | Error 32 |
+| `sweep_without_cache_uses_absolute_backstop` | No cache -> backstop applies | Passes + Error 32 |
+
+Liability floor tests live in `escrow/src/tests/external_calls.rs` (unchanged from prior release).
+
+**Status:** Accepted  
+**Date:** 2026-03-28  
 **Updated:** 2026-05-28 — liability floor invariant  
 **Refs:** `escrow/src/lib.rs` — `sweep_terminal_dust`, `refund`, `DataKey::FundingToken`, `DataKey::Treasury`, `DataKey::DistributedPrincipal`; `escrow/src/external_calls.rs` — `transfer_funding_token_with_balance_checks`
 
