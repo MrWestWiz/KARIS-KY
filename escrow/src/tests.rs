@@ -65,6 +65,7 @@ mod import_state_fresh_instance;
 mod init;
 mod integration;
 mod legal_hold;
+mod merkle_proof;
 mod partial_settle_invariants;
 mod properties;
 mod properties_funding;
