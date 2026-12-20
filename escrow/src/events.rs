@@ -907,4 +907,10 @@ pub struct EscrowCloned {
     pub maturity: u64,
     /// New amount for the cloned escrow.
     pub new_amount: i128,
+    /// Contract address of the template (lineage).
+    pub template_contract: Address,
+    /// Sequential index in clone ledger (1-based).
+    pub clone_ledger_index: u32,
+    /// Ledger timestamp when clone was created.
+    pub cloned_at_ledger_timestamp: u64,
 }

@@ -258,6 +258,23 @@ pub struct FundingCloseSnapshot {
     pub closed_at_ledger_sequence: u32,
 }
 
+/// Clone lineage record: tracks the template contract address and position in the clone ledger.
+/// **Immutable** once written at clone time; write-once enforced by the contract.
+/// Only present on escrows created via [`LiquifactEscrow::clone_settled_escrow`].
+/// Absent for escrows created by [`LiquifactEscrow::init`].
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct CloneLineage {
+    /// Contract address of the settled template escrow from which this clone was derived.
+    pub template_contract: Address,
+    /// Sequential index in the clone ledger (1-based; each clone increments this).
+    pub clone_ledger_index: u32,
+    /// Ledger timestamp when the clone was created.
+    pub cloned_at_ledger_timestamp: u64,
+    /// Ledger sequence when the clone was created.
+    pub cloned_at_ledger_sequence: u32,
+}
+
 /// Custom option-like enum to represent the captured funding close snapshot.
 /// Models standard option semantics as a contracttype to avoid standard library
 /// blanket trait limitations in Soroban SDK testutils.

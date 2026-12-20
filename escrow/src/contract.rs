@@ -1328,6 +1328,30 @@ impl LiquifactEscrow {
         Self::clone_settled_escrow_impl(env, template_contract, new_invoice_id, new_amount)
     }
 
+    /// Returns the clone lineage record for this escrow, or `None` if this escrow was created
+    /// by [`LiquifactEscrow::init`] rather than [`LiquifactEscrow::clone_settled_escrow`].
+    ///
+    /// **Lineage** is **immutable** once written at clone time and captures:
+    /// - The template contract address (source of configuration)
+    /// - Sequential clone ledger index (position in the clone tree)
+    /// - Ledger timestamp and sequence when the clone was created
+    ///
+    /// This enables:
+    /// - Indexers to link clones back to templates without event scraping
+    /// - Operators to audit which templates produced live escrows
+    /// - Backends to render clone tree visualizations for admin dashboards
+    ///
+    /// # Returns
+    ///
+    /// [`Some(CloneLineage)`] when this escrow is a clone; [`None`] when created via `init`.
+    ///
+    /// # Authorization
+    ///
+    /// None — pure read; no auth required. Safe to call before or after any escrow state.
+    pub fn get_clone_lineage(env: Env) -> Option<CloneLineage> {
+        Self::get_clone_lineage_impl(env)
+    }
+
     /// SME pulls funded liquidity. Transfers `funded_amount` of the bound funding token
     /// from this contract to `sme_address`, then transitions status to 3 (withdrawn).
     /// Blocked when a legal hold is active.
