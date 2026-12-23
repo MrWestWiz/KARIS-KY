@@ -210,8 +210,14 @@ impl LiquifactEscrow {
         Self::has_maturity_lock_impl(env)
     }
 
-    /// Move up to `amount` (capped by balance and [`MAX_DUST_SWEEP_AMOUNT`]) of the **funding token**
-    /// from this contract to [`DataKey::Treasury`].
+    /// Move up to `amount` (capped by balance and the **decimals-aware ceiling**) of the **funding
+    /// token** from this contract to [`DataKey::Treasury`].
+    ///
+    /// The effective ceiling is computed from the cached token decimals as
+    /// `min(10^decimals / 1000, MAX_DUST_SWEEP_AMOUNT)`.  For 7-decimal Stellar USDC this is
+    /// 10 000 base units (0.001 USDC); for tokens where the cache is absent or decimals yield zero
+    /// the absolute backstop [`MAX_DUST_SWEEP_AMOUNT`] applies.  See
+    /// [`crate::constants::dust_sweep_ceiling_for_decimals`] for the precise computation.
     ///
     /// # Terminal state requirement
     /// Only permitted when [`InvoiceEscrow::status`] is **2 (settled)**, **3 (withdrawn)**, or

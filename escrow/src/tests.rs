@@ -57,6 +57,7 @@ mod dust_sweep_ceiling;
 mod event_schema_conformance;
 mod external_calls;
 mod external_calls_mocked;
+mod dust_sweep_ceiling;
 mod fee_collection;
 mod funding;
 mod get_limits;
