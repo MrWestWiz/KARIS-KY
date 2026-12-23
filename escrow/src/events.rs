@@ -191,6 +191,8 @@ pub struct AdminTransferredEvent {
     #[topic]
     pub invoice_id: Symbol,
     pub new_admin: Address,
+    /// Ledger timestamp when acceptance occurred.
+    pub accepted_at: u64,
 }
 
 #[contractevent]
@@ -201,6 +203,8 @@ pub struct AdminProposedEvent {
     pub invoice_id: Symbol,
     pub current_admin: Address,
     pub pending_admin: Address,
+    /// Ledger timestamp at which this proposal expires if not accepted.
+    pub expires_at: u64,
 }
 
 /// Emitted by [`LiquifactEscrow::init`] when the supplied `admin` address resolves to a

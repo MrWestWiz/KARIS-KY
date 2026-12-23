@@ -2,7 +2,8 @@
 
 **Status:** Accepted  
 **Date:** 2026-03-28  
-**Refs:** `escrow/src/lib.rs` — `init`, `fund`, `settle`, `withdraw`, `claim_investor_payout`, `sweep_terminal_dust`, `set_legal_hold`, `propose_admin`, `accept_admin`
+**Updated:** 2026-04-10 (admin proposal expiry & boundaries)  
+**Refs:** `escrow/src/lib.rs` — `init`, `fund`, `settle`, `withdraw`, `claim_investor_payout`, `sweep_terminal_dust`, `set_legal_hold`, `propose_admin`, `accept_admin`, `clear_expired_admin_proposal`
 
 ---
 
@@ -24,11 +25,42 @@ Multiple principals interact with the escrow (admin, SME, investors, treasury). 
 | `update_funding_target`, `update_maturity`, `migrate` | `admin` |
 | `propose_admin` | current `admin` |
 | `accept_admin` | pending admin stored in `DataKey::PendingAdmin` |
+| `clear_expired_admin_proposal` | current `admin` |
 | `record_sme_collateral_commitment` | `sme_address` |
 
-`admin` and `treasury` are stored at `init`; `treasury` is immutable, while `admin` rotates only through a two-step handover. The current admin calls `propose_admin(new_admin)`, which stores `DataKey::PendingAdmin` without changing authority. The pending address must then call `accept_admin()`, which requires its own authorization, promotes it into `InvoiceEscrow::admin`, and clears `DataKey::PendingAdmin`. The deprecated `transfer_admin` shim must not be treated as an immediate transfer; it only creates the pending proposal.
+## Admin Handover State Machine
 
-There is no superuser that can act as all roles simultaneously unless the same key is used for multiple roles — which is a deployment concern, not a contract concern.
+The admin transfer follows a **two-step proposal-and-acceptance pattern** with time-bounded validity:
+
+1. **Current admin calls `propose_admin(new_admin)`:**
+   - Stores `new_admin` in `DataKey::PendingAdmin`
+   - Records expiry timestamp in `DataKey::PendingAdminExpiresAt` (now + `ADMIN_PROPOSAL_TTL_SECS` = 24 hours)
+   - Emits `AdminProposedEvent` with expiry timestamp
+   - **Admin authority does not change**
+
+2. **Nominated address calls `accept_admin()`:**
+   - Checks that proposal has not expired (now < `PendingAdminExpiresAt`)
+   - Rejects with `AdminProposalExpired` if stale
+   - Requires `new_admin`'s authorization
+   - On success: promotes pending address into `InvoiceEscrow::admin` and clears both proposal storage keys
+   - Emits `AdminTransferredEvent` with acceptance timestamp
+   - **Admin authority changes only here**
+
+3. **Optional cleanup:** Current admin may call `clear_expired_admin_proposal()` to revoke a stale proposal without waiting for auto-expiry.
+
+### Proposal expiry behavior
+
+- Stale proposals are **not** automatically garbage-collected; they remain until:
+  - Successfully accepted by the pending admin
+  - Explicitly cleared by the current admin via `clear_expired_admin_proposal()`
+  - A new `propose_admin()` call overwrites the pending state
+- On `accept_admin()` attempt after expiry, the call fails with typed error `AdminProposalExpired` instead of silently promoting the stale address.
+
+### Security implications
+
+- **No single-transaction bypass:** `transfer_admin` is deprecated and raises `TransferAdminDeprecated` (error 82). The two-step pattern is now mandatory.
+- A typo'd nomination (e.g., wrong address) requires only a new `propose_admin()` call to correct — the pending state is overwritten and the escrow's admin does not lock.
+- An acceptance window of 24 hours balances operational convenience against indefinite exposure (a hostile or negligent successor cannot hold the escrow hostage forever).
 
 ## Consequences
 
@@ -37,10 +69,21 @@ There is no superuser that can act as all roles simultaneously unless the same k
 - **SME identity verification:** `withdraw` explicitly verifies that the caller is the registered SME address (`caller == escrow.sme_address`) after `require_auth()` succeeds. This prevents confusion from cross-calling multiple escrow instances or unauthorized invocation where auth could be spoofed through contract-account delegation.
 - Treasury auth on `sweep_terminal_dust` means the admin cannot drain the contract as "dust" unless it is also the treasury.
 - Legal hold can only be set/cleared by admin, so governance controls compliance freezes.
-- Admin authority changes only after both the current admin and successor have authorized. A typo in `new_admin` can be corrected by a new `propose_admin` call and does not lock admin-gated paths.
-- `DataKey::PendingAdmin` is cleared after successful acceptance so stale proposals cannot be reused.
+- **Admin handover is intentionally ponderous:** both current and successor must explicitly authorize; a single-transaction bypass is impossible. A typo cannot lock admin paths indefinitely.
+- Admin authority changes only after both parties have confirmed their intent: current admin proposes, successor accepts, within a 24-hour window.
+- Stale proposals can be cleaned up by the admin or fail safely on acceptance attempt.
 
 ## Rejected alternatives
 
 - **Admin can do everything:** creates a single point of failure; role separation limits blast radius.
 - **No treasury auth on sweep:** would let anyone trigger dust transfers once terminal; treasury auth is a cheap extra gate.
+- **Unlimited proposal TTL:** an indefinite acceptance window exposes the escrow to stale, abandoned, or compromised nominees indefinitely.
+- **Single-transaction `transfer_admin`:** enables typo'd or hostile transfers to complete unilaterally without confirmation from the successor.
+- **Auto-garbage-collect on expiry:** requires expensive iteration over storage on every proposal check; explicit cleanup is cheaper and more transparent.
+
+## Testing & boundary verification
+
+Proposal expiry is tested at boundary ledger timestamps:
+- `accept_admin()` succeeds when now < expires_at
+- `accept_admin()` fails with `AdminProposalExpired` when now >= expires_at
+- Tests in `escrow/src/tests/admin.rs` verify ±1 ledger second boundary conditions and multiple consecutive proposals.

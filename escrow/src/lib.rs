@@ -478,17 +478,9 @@ pub const MAX_STATE_SNAPSHOTS: u32 = 16;
 /// Pending legal-hold proposals expire one hour after admin authorization.
 pub const LEGAL_HOLD_PROPOSAL_TTL_SECS: u64 = 3_600;
 
-/// Custody assertion tolerance in basis points (0.1% = 10 bps).
-///
-/// When asserting that the contract balance covers recorded liabilities (funded_amount + accrued_yield),
-/// a small discrepancy is acceptable to account for:
-/// - Dust from prior partial sweeps (rounding down in `sweep_terminal_dust`).
-/// - Rounding artifacts in yield calculations (basis-point arithmetic).
-/// - Minor precision loss from fixed-point division.
-///
-/// This tolerance applies to settle, claim, and other value-bearing transitions.
-/// Violations beyond this threshold trigger [`EscrowError::InsufficientContractBalance`] (183).
-pub const CUSTODY_ASSERTION_DUST_TOLERANCE_BIPS: i64 = 10; // 0.1%
+/// Pending admin proposals expire 24 hours after the current admin nominates a successor.
+/// Stale proposals are rejected on [`LiquifactEscrow::accept_admin`] attempt.
+pub const ADMIN_PROPOSAL_TTL_SECS: u64 = 24 * 60 * 60; // 86_400 seconds
 
 /// Contract limit constants exposed via the [`LiquifactEscrow::get_limits`] getter.
 ///
@@ -962,6 +954,11 @@ pub enum DataKey {
     /// Proposed successor admin waiting for [`LiquifactEscrow::accept_admin`].
     /// Absent ⇒ no pending handover. Cleared after successful acceptance.
     PendingAdmin,
+    /// Ledger timestamp at which the pending admin proposal expires.
+    /// Absent ⇒ no pending proposal. Cleared after successful acceptance or expiry.
+    /// Set together with [`DataKey::PendingAdmin`] by [`LiquifactEscrow::propose_admin`].
+    /// Stale proposals are rejected on [`LiquifactEscrow::accept_admin`] attempt.
+    PendingAdminExpiresAt,
     /// Count of distinct investor addresses that have a non-zero [`DataKey::InvestorContribution`].
     /// Written as `0` at init; incremented once per new investor in `fund_impl`.
     UniqueFunderCount,
@@ -1730,6 +1727,16 @@ impl ErrorDiagnostic {
             context: Some(String::from_str(env, context)),
         }
     }
+}
+
+/// Pending admin proposal details: address and expiry timestamp.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingAdminInfo {
+    /// Address nominated as the successor admin.
+    pub pending_admin: Address,
+    /// Ledger timestamp at which the proposal expires if not accepted.
+    pub expires_at: u64,
 }
 
 /// Wraps an [`ErrorDiagnostic`] for publication, emitted by entrypoints that fail with a

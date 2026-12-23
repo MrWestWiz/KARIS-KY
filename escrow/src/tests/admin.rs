@@ -3673,3 +3673,243 @@ fn test_update_funding_target_at_and_above_liability_floor() {
     // Verify status is still open (0)
     assert_eq!(updated.status, 0);
 }
+
+// ── Admin Proposal Expiry Tests (ADR-002 security boundary) ──────────────────
+
+/// Basic admin proposal succeeds and stores expiry timestamp.
+#[test]
+fn test_admin_proposal_stores_expiry() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    let proposed_at = env.ledger().timestamp();
+    client.propose_admin(&new_admin);
+
+    let pending_info = client.get_pending_admin_info().expect("pending admin info should exist");
+    assert_eq!(pending_info.pending_admin, new_admin);
+    assert_eq!(
+        pending_info.expires_at,
+        proposed_at + crate::ADMIN_PROPOSAL_TTL_SECS
+    );
+}
+
+/// Accept succeeds when proposal is not yet expired (now < expires_at).
+#[test]
+fn test_admin_accept_before_expiry_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    client.propose_admin(&new_admin);
+    
+    // No ledger advance; now < expires_at
+    let escrow = client.accept_admin(&new_admin);
+    assert_eq!(escrow.admin, new_admin);
+}
+
+/// Accept rejects when proposal has expired (now >= expires_at).
+/// Boundary: exactly at expiry timestamp should fail.
+#[test]
+#[should_panic(expected = "AdminProposalExpired")]
+fn test_admin_accept_at_expiry_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    let proposed_at = env.ledger().timestamp();
+    client.propose_admin(&new_admin);
+
+    // Advance ledger to exactly the expiry timestamp
+    let expires_at = proposed_at + crate::ADMIN_PROPOSAL_TTL_SECS;
+    env.ledger().set_timestamp(expires_at);
+
+    // Should fail: now >= expires_at
+    client.accept_admin(&new_admin);
+}
+
+/// Accept rejects when proposal is well past expiry.
+#[test]
+#[should_panic(expected = "AdminProposalExpired")]
+fn test_admin_accept_after_expiry_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    let proposed_at = env.ledger().timestamp();
+    client.propose_admin(&new_admin);
+
+    // Advance ledger well past expiry
+    let expires_at = proposed_at + crate::ADMIN_PROPOSAL_TTL_SECS;
+    env.ledger().set_timestamp(expires_at + 1_000);
+
+    // Should fail: now > expires_at
+    client.accept_admin(&new_admin);
+}
+
+/// Accept succeeds if executed one ledger second before expiry.
+#[test]
+fn test_admin_accept_one_ledger_before_expiry_succeeds() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    let proposed_at = env.ledger().timestamp();
+    client.propose_admin(&new_admin);
+
+    // Advance ledger to 1 second before expiry
+    let expires_at = proposed_at + crate::ADMIN_PROPOSAL_TTL_SECS;
+    env.ledger().set_timestamp(expires_at - 1);
+
+    // Should succeed: now < expires_at
+    let escrow = client.accept_admin(&new_admin);
+    assert_eq!(escrow.admin, new_admin);
+}
+
+/// Admin can clear an expired proposal manually.
+#[test]
+fn test_admin_clear_expired_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    client.propose_admin(&new_admin);
+
+    // Advance past expiry
+    let proposed_at = env.ledger().timestamp();
+    let expires_at = proposed_at + crate::ADMIN_PROPOSAL_TTL_SECS;
+    env.ledger().set_timestamp(expires_at + 100);
+
+    // Admin can clear the stale proposal
+    client.clear_expired_admin_proposal();
+
+    // Verify no pending admin remains
+    let pending_info = client.get_pending_admin_info();
+    assert_eq!(pending_info, None);
+}
+
+/// Admin can clear a non-expired proposal if desired.
+#[test]
+fn test_admin_clear_valid_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    client.propose_admin(&new_admin);
+
+    // Clear before expiry (optional cleanup)
+    client.clear_expired_admin_proposal();
+
+    // Verify no pending admin remains
+    let pending_info = client.get_pending_admin_info();
+    assert_eq!(pending_info, None);
+}
+
+/// New proposal overwrites prior pending state.
+#[test]
+fn test_admin_new_proposal_overwrites_prior() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin_1 = Address::generate(&env);
+    let new_admin_2 = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    let proposed_at_1 = env.ledger().timestamp();
+    client.propose_admin(&new_admin_1);
+
+    let pending_info_1 = client.get_pending_admin_info().expect("pending should exist");
+    assert_eq!(pending_info_1.pending_admin, new_admin_1);
+
+    // Advance and propose a different admin
+    env.ledger().set_timestamp(proposed_at_1 + 100);
+    let proposed_at_2 = env.ledger().timestamp();
+    client.propose_admin(&new_admin_2);
+
+    let pending_info_2 = client.get_pending_admin_info().expect("pending should exist");
+    assert_eq!(pending_info_2.pending_admin, new_admin_2);
+    assert_eq!(
+        pending_info_2.expires_at,
+        proposed_at_2 + crate::ADMIN_PROPOSAL_TTL_SECS
+    );
+}
+
+/// Trying to accept when no proposal exists fails with NoPendingAdmin.
+#[test]
+#[should_panic(expected = "NoPendingAdmin")]
+fn test_admin_accept_no_proposal_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let some_address = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    // No proposal made; attempt accept
+    client.accept_admin(&some_address);
+}
+
+/// Clearing when no proposal exists fails with NoPendingAdmin.
+#[test]
+#[should_panic(expected = "NoPendingAdmin")]
+fn test_admin_clear_no_proposal_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    // No proposal made; attempt clear
+    client.clear_expired_admin_proposal();
+}
+
+/// Proposing same address as current admin fails.
+#[test]
+#[should_panic(expected = "NewAdminSameAsCurrent")]
+fn test_admin_propose_same_address_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    // Try to propose the current admin
+    client.propose_admin(&admin);
+}
+
+/// TransferAdmin is deprecated and fails with TransferAdminDeprecated error.
+#[test]
+#[should_panic(expected = "TransferAdminDeprecated")]
+fn test_transfer_admin_deprecated_fails() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, admin, sme) = setup(&env);
+    let new_admin = Address::generate(&env);
+
+    default_init(&client, &env, &admin, &sme);
+
+    // Attempt to use the deprecated single-transaction path
+    client.transfer_admin(&new_admin);
+}

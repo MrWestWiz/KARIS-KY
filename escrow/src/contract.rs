@@ -173,6 +173,20 @@ impl LiquifactEscrow {
         Self::get_pending_admin_impl(env)
     }
 
+    /// Returns detailed pending admin info (address and expiry timestamp), or [`None`]
+    /// when no admin handover is in progress. Use this to check both the pending address
+    /// and the deadline before calling [`LiquifactEscrow::accept_admin`].
+    ///
+    /// # Returns
+    /// - [`Some(PendingAdminInfo)`] with the pending address and expiry timestamp.
+    /// - [`None`] if no proposal is currently pending.
+    ///
+    /// # Authorization
+    /// None — pure read; no auth required. Safe to call at any time.
+    pub fn get_pending_admin_info(env: Env) -> Option<PendingAdminInfo> {
+        Self::get_pending_admin_info_impl(env)
+    }
+
     /// Compare the escrow contract's current funding-token balance to the recorded `funded_amount`.
     ///
     /// Returns a signed discrepancy equal to `contract_balance - recorded_funded_amount`.
@@ -1674,6 +1688,22 @@ impl LiquifactEscrow {
     #[deprecated(note = "use propose_admin followed by accept_admin")]
     pub fn transfer_admin(env: Env, new_admin: Address) -> InvoiceEscrow {
         Self::transfer_admin_impl(env, new_admin)
+    }
+
+    /// Clear an expired pending admin proposal. The current admin may call this to revoke
+    /// a stale proposal if no successor has accepted it yet.
+    ///
+    /// This is an optional cleanup operation; expired proposals are also automatically rejected
+    /// on [`LiquifactEscrow::accept_admin`] attempt. Clearing allows the admin to issue a new
+    /// proposal without waiting for expiry to pass.
+    ///
+    /// # Authorization
+    /// Requires the current [`InvoiceEscrow::admin`].
+    ///
+    /// # Errors
+    /// - [`EscrowError::NoPendingAdmin`] if no pending proposal exists.
+    pub fn clear_expired_admin_proposal(env: Env) {
+        Self::clear_expired_admin_impl(env)
     }
 
     /// Transition an **open** escrow (status 0) to **cancelled** (status 4).

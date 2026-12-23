@@ -223,6 +223,19 @@ impl LiquifactEscrow {
         env.storage().instance().get(&DataKey::PendingAdmin)
     }
 
+    /// Returns detailed pending admin info (address and expiry timestamp), or [`None`]
+    /// when no admin handover is in progress. Use this to check both the pending address
+    /// and the deadline before calling [`LiquifactEscrow::accept_admin`].
+    pub(crate) fn get_pending_admin_info_impl(env: Env) -> Option<PendingAdminInfo> {
+        let pending_admin: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
+        let expires_at: Option<u64> = env.storage().instance().get(&DataKey::PendingAdminExpiresAt);
+
+        match (pending_admin, expires_at) {
+            (Some(pending_admin), Some(expires_at)) => Some(PendingAdminInfo { pending_admin, expires_at }),
+            _ => None,
+        }
+    }
+
     /// Move up to `amount` (capped by balance and [`MAX_DUST_SWEEP_AMOUNT`]) of the **funding token**
     /// from this contract to [`DataKey::Treasury`].
     ///
@@ -1430,6 +1443,8 @@ impl LiquifactEscrow {
     /// Emits typed [`EscrowError`] codes when the escrow is uninitialized or `new_admin` is the
     /// current admin.
     pub(crate) fn propose_admin_impl(env: Env, new_admin: Address) -> Address {
+        use crate::ADMIN_PROPOSAL_TTL_SECS;
+
         let escrow = Self::load_escrow_require_admin(&env);
 
         ensure(
@@ -1438,15 +1453,23 @@ impl LiquifactEscrow {
             EscrowError::NewAdminSameAsCurrent,
         );
 
+        let now = env.ledger().timestamp();
+        let expires_at = now.checked_add(ADMIN_PROPOSAL_TTL_SECS)
+            .unwrap_or_else(|| fail(&env, EscrowError::LedgerTimestampOverflow));
+
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdminExpiresAt, &expires_at);
 
         AdminProposedEvent {
             name: symbol_short!("adm_prop"),
             invoice_id: escrow.invoice_id.clone(),
             current_admin: escrow.admin.clone(),
             pending_admin: new_admin.clone(),
+            expires_at,
         }
         .publish(&env);
 
@@ -1455,7 +1478,7 @@ impl LiquifactEscrow {
             name: symbol_short!("adm_chg"),
             invoice_id: escrow.invoice_id.clone(),
             actor: escrow.admin.clone(),
-            timestamp: env.ledger().timestamp(),
+            timestamp: now,
             kind: symbol_short!("proposed"),
             old_admin: escrow.admin,
             new_admin: new_admin.clone(),
@@ -1470,17 +1493,33 @@ impl LiquifactEscrow {
     /// The address stored in [`DataKey::PendingAdmin`] must authorize this call. On success it is
     /// promoted into [`InvoiceEscrow::admin`] and the pending key is cleared, so admin authority
     /// changes only after both the current admin and successor have explicitly authorized.
+    ///
+    /// # Proposal expiry
+    /// The pending proposal must not have expired (checked against [`DataKey::PendingAdminExpiresAt`]).
+    /// Stale proposals are rejected with [`EscrowError::AdminProposalExpired`]. The admin can
+    /// issue a new proposal to extend the window.
     pub(crate) fn accept_admin_impl(env: Env) -> InvoiceEscrow {
         let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
         ensure(&env, pending.is_some(), EscrowError::NoPendingAdmin);
         let pending = pending.unwrap();
+
+        // Check proposal expiry
+        let expires_at: Option<u64> = env.storage().instance().get(&DataKey::PendingAdminExpiresAt);
+        if let Some(expiry) = expires_at {
+            let now = env.ledger().timestamp();
+            ensure(&env, now < expiry, EscrowError::AdminProposalExpired);
+        }
+
         pending.require_auth();
 
         let mut escrow = Self::get_escrow_impl(env.clone());
+        let old_admin = escrow.admin.clone();
         escrow.admin = pending.clone();
+        let now = env.ledger().timestamp();
 
         env.storage().instance().set(&DataKey::Escrow, &escrow);
         env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage().instance().remove(&DataKey::PendingAdminExpiresAt);
         env.storage()
             .instance()
             .remove(&DataKey::LegalHoldProposalExpiresAt);
@@ -1489,6 +1528,7 @@ impl LiquifactEscrow {
             name: symbol_short!("admin"),
             invoice_id: escrow.invoice_id.clone(),
             new_admin: pending.clone(),
+            accepted_at: now,
         }
         .publish(&env);
 
@@ -1497,9 +1537,9 @@ impl LiquifactEscrow {
             name: symbol_short!("adm_chg"),
             invoice_id: escrow.invoice_id.clone(),
             actor: pending.clone(),
-            timestamp: env.ledger().timestamp(),
+            timestamp: now,
             kind: symbol_short!("accepted"),
-            old_admin: escrow.admin.clone(),
+            old_admin,
             new_admin: pending.clone(),
         }
         .publish(&env);
@@ -1507,15 +1547,44 @@ impl LiquifactEscrow {
         escrow
     }
 
-    /// Deprecated shim for the former one-step admin transfer API.
+    /// Deprecated: `transfer_admin` is no longer supported.
     ///
-    /// This function now only proposes `new_admin` by delegating to
-    /// [`LiquifactEscrow::propose_admin`]. The proposed address must still call
-    /// [`LiquifactEscrow::accept_admin`] before admin authority changes.
+    /// For security, the two-step handover via [`LiquifactEscrow::propose_admin`] and
+    /// [`LiquifactEscrow::accept_admin`] is now mandatory. This ensures both the current admin
+    /// and successor explicitly authorize the transfer, preventing typo'd or hostile transfers
+    /// from completing unilaterally.
+    ///
+    /// # Errors
+    /// Always fails with [`EscrowError::TransferAdminDeprecated`].
     #[deprecated(note = "use propose_admin followed by accept_admin")]
-    pub(crate) fn transfer_admin_impl(env: Env, new_admin: Address) -> InvoiceEscrow {
-        Self::propose_admin_impl(env.clone(), new_admin);
-        Self::get_escrow_impl(env)
+    pub(crate) fn transfer_admin_impl(env: Env, _new_admin: Address) -> InvoiceEscrow {
+        fail(&env, EscrowError::TransferAdminDeprecated)
+    }
+
+    /// Clear an expired pending admin proposal. The current admin may call this to revoke
+    /// a stale proposal if no successor has accepted it yet.
+    ///
+    /// This is an optional cleanup operation; expired proposals are also automatically rejected
+    /// on [`LiquifactEscrow::accept_admin`] attempt. Clearing allows the admin to issue a new
+    /// proposal without waiting for expiry to pass.
+    ///
+    /// # Authorization
+    /// Requires the current [`InvoiceEscrow::admin`].
+    ///
+    /// # Errors
+    /// - [`EscrowError::NoPendingAdmin`] if no pending proposal exists.
+    /// - [`EscrowError::EscrowNotInitialized`] if called before init.
+    pub(crate) fn clear_expired_admin_impl(env: Env) {
+        let escrow = Self::load_escrow_require_admin(&env);
+
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
+        ensure(&env, pending.is_some(), EscrowError::NoPendingAdmin);
+
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage().instance().remove(&DataKey::PendingAdminExpiresAt);
+
+        // No event emitted for cleanup — it's not a state change to the escrow itself,
+        // just removal of pending proposal storage.
     }
 
     /// Transition an **open** escrow (status 0) to **cancelled** (status 4).
