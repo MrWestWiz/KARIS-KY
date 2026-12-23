@@ -7,11 +7,34 @@ Soroban charges CPU and memory instructions per host function invocation. Instan
 duplicate reads of the same key within a single host function call directly reduces the
 instruction budget consumed per transaction — without changing observable behavior.
 
-No wall-clock benchmarking harness exists in this repository. `cargo llvm-cov` measures line
-coverage only. Storage-op counts below are obtained from the in-repo storage-op counting harness
-(`escrow/src/test.rs`, `storage_op_counts` helper), which instruments the storage layer to count
-`get`/`set` calls per entrypoint invocation. Cost savings are otherwise reasoned from the Soroban
-host cost schedule, not measured wall-clock time.
+Soroban budget measurements use `env.budget().cpu_instruction_cost()` and
+`env.budget().memory_bytes_cost()`; they are host-budget costs, not wall-clock timings. The
+`storage_key_cost_benchmark.rs` test prints a stable CSV for representative direct storage reads
+and writes. Run it with
+`cargo test -p karis_ky_escrow storage_key_access_costs -- --ignored --nocapture`.
+The test uses a test-only bucket-key fixture because the active `DataKey` enum has no bucket
+variant, and does not change the production storage layout.
+
+The local implementation environment for the benchmark documentation update did not include
+`cargo`, so no numeric CPU/memory results are recorded below. Do not treat qualitative estimates
+or the existing storage-op counts as measured Soroban budget costs.
+
+## Summary getter hot keys and follow-up
+
+`get_escrow_summary` reads 15 distinct keys per call (16 storage reads total):
+`Escrow` is read twice, while each of `LegalHold`, `LegalHoldReason`,
+`FundingCloseSnapshot`, `UniqueFunderCount`, `AllowlistActive`, `DisputePaused`,
+`Version`, `SmeCollateralPledge`, `PrimaryAttestationHash`,
+`AttestationAppendLog`, `YieldToken`, `OracleContract`, `NftContract`, and
+`SettlementNft` is read once.
+
+The duplicate `Escrow` read comes from loading the state for the summary and
+then calling `has_maturity_lock`, which loads it again. The follow-up
+[sweet-baddy/KARIS-KY#1165](https://github.com/sweet-baddy/KARIS-KY/issues/1165)
+targets reusing the already-loaded value. Its source-level before/after count
+is 2 → 1 reads of `Escrow` per call (−1, or 50% for that key); the total
+summary read count would be 16 → 15. These are access counts, not CPU/memory
+budget deltas; record the budget measurements when the benchmark can be run.
 
 ---
 
@@ -308,3 +331,55 @@ catch it before the code reaches mainnet.
 - Reworking `settle` to be O(1) when auto-distribution is enabled (tracked
   separately).
 - Benchmarking `partial_settle` (covered by issue #22 docs).
+
+---
+
+## Treasury runbook: decimals-aware dust-sweep ceiling (issue #1041)
+
+### Background
+
+`sweep_terminal_dust(amount)` previously enforced a single raw-integer ceiling
+(`MAX_DUST_SWEEP_AMOUNT = 100_000_000`) regardless of the funding token's decimal places.
+For 7-decimal Stellar USDC this is 10 USDC, which is a reasonable dust cap. For a 0-decimal
+asset it is 100 000 000 whole tokens — several orders of magnitude too permissive. For a
+12-decimal asset it is only 0.000 1 of one token — far too restrictive.
+
+### New ceiling rule
+
+Since issue #1041 the effective ceiling is computed on-chain from the cached token decimals:
+
+```
+scaled_unit       = 10 ^ decimals
+policy_ceiling    = scaled_unit / 1000       (integer division, 0.1% of one token unit)
+effective_ceiling = min(policy_ceiling, MAX_DUST_SWEEP_AMOUNT)
+```
+
+`MAX_DUST_SWEEP_AMOUNT` (100 000 000) remains the **absolute backstop** and is never exceeded.
+
+### Quick reference for common assets
+
+| Asset | Decimals | Effective ceiling (base units) | Human-readable |
+|---|---|---|---|
+| Stellar USDC | 7 | 10 000 | 0.001 USDC |
+| XLM (native) | 7 | 10 000 | 0.001 XLM |
+| 6-decimal token | 6 | 1 000 | 0.001 token |
+| 4-decimal token | 4 | 10 | 0.001 token |
+| 0-decimal token | 0 | 100 000 000 (backstop) | 100 000 000 units |
+| 12-decimal token | 12 | 100 000 000 (backstop) | 0.000 000 1 token |
+| 39+ decimal token | >=39 | 100 000 000 (backstop) | backstop |
+
+### Treasury operator instructions
+
+1. **Before sweeping**, call `get_token_metadata_cache()` to confirm the cached decimals.
+2. The effective per-call ceiling is `min(10^decimals / 1000, 100_000_000)`.
+3. If the cache appears stale (after a token contract upgrade), call `revalidate_token_cache()`
+   as admin to refresh the cached decimals before the sweep.
+4. Attempting to sweep more than the effective ceiling returns error code **32** (`SweepAmountExceedsMax`).
+5. The liability floor (error code **42**, `SweepExceedsLiabilityFloor`) still applies in
+   cancelled-state escrows and is independent of the ceiling change.
+
+### Storage impact
+
+`sweep_terminal_dust_impl` now reads `DataKey::TokenMetadataCache` once from instance storage
+in addition to the existing reads. This is a single additional instance-storage read per sweep
+call, well within the Soroban instruction budget.

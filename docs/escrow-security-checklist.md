@@ -1,8 +1,12 @@
 # Escrow Security Checklist
 
-> Issue #167 — Soroban security research.
-> Scope: `escrow/src/lib.rs` and `escrow/src/external_calls.rs`.
-> Schema version: [`SCHEMA_VERSION`] = 6.
+> **For comprehensive threat analysis and test cross-references, see [`docs/arch/threat-model.md`](./arch/threat-model.md).**
+>
+> This document provides a quick-reference checklist of controls. The threat model document (`threat-model.md`) details:
+> - Adversary model (§1): Rogue admin, hostile SME, non-paying investor, malicious token
+> - STRIDE risk categories (§2): Spoofing, tampering, repudiation, information disclosure, DoS, privilege escalation
+> - Entrypoint threat analysis (§3): 118 public functions, mitigations, and test cross-references
+> - Threat summary by adversary (§4): Attack vectors, impact, and recovery
 
 ---
 

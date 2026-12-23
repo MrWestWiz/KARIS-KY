@@ -116,6 +116,13 @@ pub enum EscrowError {
     /// [`LiquifactEscrow::propose_admin`] nominated the current admin address.
     NewAdminSameAsCurrent = 80,
 
+    /// [`LiquifactEscrow::accept_admin`] called but the pending admin proposal has expired.
+    AdminProposalExpired = 81,
+
+    /// [`LiquifactEscrow::transfer_admin`] is deprecated and no longer supported.
+    /// Use [`LiquifactEscrow::propose_admin`] followed by [`LiquifactEscrow::accept_admin`] instead.
+    TransferAdminDeprecated = 82,
+
     /// [`LiquifactEscrow::migrate`] `from_version` does not match stored version.
     MigrationVersionMismatch = 90,
     /// [`LiquifactEscrow::migrate`] called at or above [`SCHEMA_VERSION`].
@@ -179,6 +186,8 @@ pub enum EscrowError {
     RefundNotCancelled = 142,
     /// [`LiquifactEscrow::refund`] for an address with zero contribution.
     NoContributionToRefund = 143,
+    /// [`LiquifactEscrow::refund`] called after the investor has already been refunded.
+    InvestorAlreadyRefunded = 144,
 
     /// `clear_legal_hold` was called without a prior `request_legal_hold_clear`.
     LegalHoldClearRequestMissing = 150,
