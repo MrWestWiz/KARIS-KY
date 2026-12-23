@@ -22,7 +22,100 @@ substantial because each investor has independent **persistent** storage entries
 
 At 1,000 investors, this totals approximately **180 KB** of persistent storage.
 
-## Merkle Root Design
+## Normative Leaf Encoding
+
+This section is the authoritative specification that the on-chain verifier, off-chain SDK helper, and integration tests all implement. All three MUST agree on this encoding.
+
+### Field order
+
+```
+leaf_data = address_string_bytes || contribution_be_bytes
+leaf      = keccak256(leaf_data)
+```
+
+1. **Address bytes** (`address_string_bytes`): the investor `Address` serialised via its Soroban strkey `String`, then converted to its UTF-8 byte representation. For a standard Stellar G-strkey this is 56 ASCII bytes; for a contract address (C-strkey) it is also 56 bytes. The length is variable and not length-prefixed.
+2. **Contribution bytes** (`contribution_be_bytes`): the investor's contribution as a **big-endian 16-byte signed integer** (`i128`). The contribution is the raw base-unit amount recorded in `DataKey::InvestorContribution(Address)` at funding close. Exactly 16 bytes, no length prefix.
+3. **No separator** between the two fields — the leaf preimage is the direct concatenation.
+
+### Domain separation
+
+Interior (parent) nodes are always 64 bytes (two concatenated 32-byte child hashes). Leaves are `len(address_bytes) + 16` bytes, which is at least 56 + 16 = 72 bytes for any valid Stellar address. Because leaf preimages are strictly longer than 64 bytes, an adversary cannot construct a leaf that collides with an interior node — this provides second-preimage resistance without an explicit domain-separation prefix.
+
+### Sibling ordering (sorted pair hashing)
+
+When combining a node with its sibling at each level of the tree, the two 32-byte hashes are sorted lexicographically before concatenation:
+
+```
+(left, right) = sort(current, sibling)   -- lexicographic order on [u8; 32]
+parent        = keccak256(left || right)
+```
+
+Sorting ensures that the proof is independent of the leaf's position in the tree (left vs. right child), so the same proof vector is valid regardless of how the off-chain tree is laid out. This prevents proof malleability from position swapping.
+
+### Worked example: two-investor tree
+
+Consider an escrow with two investors at funding close:
+
+```
+Investor A: address = "GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW"
+            contribution = 50_000_000  (50 USDC, 7 decimals)
+
+Investor B: address = "GCAPTAINAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contribution = 30_000_000  (30 USDC, 7 decimals)
+```
+
+**Step 1 — build the two leaves:**
+
+```
+addr_A_bytes = UTF-8("GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVW")  -- 56 bytes
+contrib_A_be = 0x00_00_00_00_02_FA_F0_80 padded to 16 bytes = 0x00000000000000000000000002FAF080
+
+leaf_A_preimage = addr_A_bytes || contrib_A_be   -- 72 bytes total
+leaf_A          = keccak256(leaf_A_preimage)     -- 32 bytes
+
+addr_B_bytes = UTF-8("GCAPTAINAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")  -- 56 bytes
+contrib_B_be = 0x00000000000000000000000001C9C380  (30_000_000 in big-endian i128)
+
+leaf_B_preimage = addr_B_bytes || contrib_B_be
+leaf_B          = keccak256(leaf_B_preimage)
+```
+
+**Step 2 — combine into the root:**
+
+```
+(left, right) = sort(leaf_A, leaf_B)   -- lexicographic comparison of the 32-byte hashes
+root          = keccak256(left || right)   -- 64-byte preimage
+```
+
+**Step 3 — proof for investor A:**
+
+```
+proof = [leaf_B]   -- the sibling at depth 1
+```
+
+**Verification path:**
+
+```
+computed_leaf = keccak256(addr_A_bytes || contrib_A_be)
+(l, r)        = sort(computed_leaf, proof[0])   -- i.e. sort(computed_leaf, leaf_B)
+computed_root = keccak256(l || r)
+assert computed_root == stored_root
+```
+
+The on-chain `verify_investor_proof_impl` follows this exact path.
+
+### Single-leaf tree
+
+When only one investor funded the escrow the tree has a single leaf. The root equals the leaf hash directly (no sibling combination step). The proof vector is empty (`proof.len() == 0`).
+
+```
+root  = keccak256(addr_bytes || contrib_be)
+proof = []
+```
+
+`verify_investor_proof` returns `true` when `proof` is empty and the stored root equals the recomputed leaf hash.
+
+
 
 Instead of iterating all investor entries on-chain (which is expensive or impossible
 in a single Soroban invocation), the contract stores a single **32-byte Merkle root**
