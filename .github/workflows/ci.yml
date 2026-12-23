@@ -392,6 +392,11 @@ jobs:
             target/perf/simulation-benchmark.csv \
             --summary "$GITHUB_STEP_SUMMARY"
 
+      - name: Validate threat model coverage
+        # Ensures docs/arch/threat-model.md § 3 covers every public entrypoint
+        # in escrow/src/contract.rs. Prevents silent gaps in threat analysis.
+        run: bash scripts/validate-threat-model-coverage.sh
+
       - name: Set up Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
