@@ -86,6 +86,7 @@ mod upgrade_compat;
 mod trace_mode;
 mod validation;
 mod yield_distribution;
+mod yield_slippage;
 mod yield_tier_table_read;
 
 /// Registers a new escrow contract instance and returns its contract id.

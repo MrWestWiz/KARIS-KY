@@ -106,3 +106,92 @@ These asserted rustdoc examples call the same helpers used by the contract:
 - Risk and accounting systems should use integer arithmetic for base-unit amounts and rational math for pro-rata ratios; avoid floating-point rounding when reconciling on-chain state.
 - Maturity and claim-lock checks are ledger-time checks, not wall-clock oracle checks.
 - Unsupported token economics remain out of scope. Fee-on-transfer, rebasing, malicious, or callback-heavy tokens are covered separately in [`escrow/src/external_calls.rs`](../escrow/src/external_calls.rs) and [`ESCROW_TOKEN_INTEGRATION_CHECKLIST.md`](ESCROW_TOKEN_INTEGRATION_CHECKLIST.md).
+
+
+---
+
+## Yield slippage: measurement basis and event-emission multiplicity
+
+### Triple definition
+
+`get_investor_yield_slippage(investor)` returns a triple `(expected_yield_bps, actual_yield_bps, deviation_bps)`:
+
+| Field | Source | Type |
+|---|---|---|
+| `expected_yield_bps` | `InvoiceEscrow::yield_bps` (escrow-level base, set at `init`) | `i64` |
+| `actual_yield_bps` | `DataKey::InvestorEffectiveYield(investor)` if set, else `yield_bps` | `i64` |
+| `deviation_bps` | `abs(actual_yield_bps - expected_yield_bps)` | `i64` |
+
+`DataKey::InvestorEffectiveYield` is set **at the investor's first deposit** via `fund` or `fund_with_commitment`. It records the tier-adjusted yield the investor locked in at that moment. Investors who fund without a yield-tier commitment receive the escrow base yield; their effective yield equals `expected_yield_bps` and `deviation_bps == 0`.
+
+### Measurement window
+
+The measurement is anchored at **funding close** (`status` transitions from `0` to `1`): the effective yield is set once at the first deposit and is immutable thereafter. The comparison always uses the escrow base yield from `InvoiceEscrow::yield_bps`, not any yield stored at settlement time. The deviation therefore reflects the spread from the escrow's originally advertised rate, computed at the moment of investor entry.
+
+### Worked numeric example
+
+```
+Escrow base yield:          yield_bps = 800   (8.00 %)
+Investor effective yield:   actual    = 1200  (12.00 %, locked via tier at deposit)
+Deviation:                  abs(1200 - 800) = 400 bps
+Configured threshold:       yield_slippage_threshold = 300 bps
+
+Result: 400 > 300 --> YieldSlippageWarning emitted at claim time
+```
+
+No-slippage example:
+
+```
+Escrow base yield:          yield_bps = 800
+Investor effective yield:   actual    = 800   (no tier, falls back to base)
+Deviation:                  abs(800 - 800) = 0 bps
+Configured threshold:       yield_slippage_threshold = 150 bps
+
+Result: 0 <= 150 --> no event emitted
+```
+
+Exact boundary: when `deviation_bps == threshold_bps` (equal) no warning is emitted. The check is strictly greater-than: `deviation_bps > threshold_bps`.
+
+### Event emission multiplicity
+
+`detect_yield_slippage` is called once per successful `claim_investor_payout` execution. Because `claim_investor_payout` is **idempotent** (a second call for an already-claimed investor exits before reaching the slippage check via the `DataKey::InvestorClaimed` guard), `YieldSlippageWarning` is emitted **at most once per investor per escrow**. No separate deduplication key is needed.
+
+Corollaries:
+
+- A **blocked claim** (e.g. commitment lock not yet expired, legal hold, wrong status) returns an error before reaching `detect_yield_slippage` and emits no slippage event.
+- A **second call after a successful claim** is silently skipped by the idempotency guard and also emits no event.
+- Neither path can produce a duplicate `YieldSlippageWarning` for the same investor.
+
+### Storage fields involved
+
+| Key | Location | Purpose |
+|---|---|---|
+| `DataKey::YieldSlippageThreshold` | Instance storage | Configured threshold in bps (`0` = disabled) |
+| `DataKey::InvestorEffectiveYield(Address)` | Persistent storage | Per-investor effective yield set at first deposit |
+| `InvoiceEscrow::yield_bps` | Instance storage (escrow struct) | Escrow base yield (`expected_yield_bps`) |
+| `DataKey::InvestorClaimed(Address)` | Persistent storage | Idempotency guard preventing duplicate events |
+
+### Verification
+
+The triple can be verified by reading the raw storage values directly:
+
+```rust
+// expected
+let expected = escrow.yield_bps;
+
+// actual (falls back to expected when no entry)
+let actual = env.storage().persistent()
+    .get::<_, i64>(&DataKey::InvestorEffectiveYield(investor.clone()))
+    .unwrap_or(expected);
+
+// deviation
+let deviation = (actual - expected).abs();
+
+// cross-check with the getter
+assert_eq!(
+    client.get_investor_yield_slippage(&investor),
+    (expected, actual, deviation)
+);
+```
+
+This recomputation is exercised in `escrow/src/tests/yield_slippage.rs`.
