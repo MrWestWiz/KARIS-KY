@@ -1,10 +1,21 @@
 # karis-ky Escrow — Audit Handoff Bundle
 
-**Contract:** `karis-ky_escrow` (`escrow/src/lib.rs`)
-**Schema version:** 7 (`SCHEMA_VERSION`)
-**Soroban SDK:** 25.0
-**Stellar protocol:** SEP-41 token interface
-**Audit date:** 2026-08-26
+**Contract:** `karis-ky_escrow` (`escrow/src/lib.rs`)  
+**Schema version:** 7 (`SCHEMA_VERSION`)  
+**Soroban SDK:** 25.0  
+**Stellar protocol:** SEP-41 token interface  
+**Audit date:** 2026-08-26  
+
+---
+
+## Critical Links
+
+- **Threat model with per-entrypoint analysis:** [`docs/arch/threat-model.md`](./arch/threat-model.md) (§1 adversaries, §2 STRIDE, §3 entrypoint table, §4 threat summary)
+- **Security checklist:** [`docs/escrow-security-checklist.md`](./escrow-security-checklist.md) (quick reference)
+- **Authorization boundaries (ADR-002):** [`docs/adr/ADR-002-auth-boundaries.md`](./adr/ADR-002-auth-boundaries.md)
+- **Legal hold procedures:** [`docs/escrow-legal-hold.md`](./escrow-legal-hold.md)
+- **Deployer security (admin threat model):** [`docs/DEPLOYER_SECURITY.md`](./DEPLOYER_SECURITY.md)
+- **Threat model validation script:** `scripts/validate-threat-model-coverage.sh` (runs in CI)
 
 ---
 

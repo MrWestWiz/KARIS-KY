@@ -90,3 +90,7 @@ pub const MAX_STATE_SNAPSHOTS: u32 = 16;
 
 /// Pending legal-hold proposals expire one hour after admin authorization.
 pub const LEGAL_HOLD_PROPOSAL_TTL_SECS: u64 = 3_600;
+
+/// Pending admin proposals expire 24 hours after the current admin nominates a successor.
+/// Stale proposals are rejected on [`LiquifactEscrow::accept_admin`] attempt.
+pub const ADMIN_PROPOSAL_TTL_SECS: u64 = 24 * 60 * 60; // 86_400 seconds

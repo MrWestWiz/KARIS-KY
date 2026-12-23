@@ -151,6 +151,11 @@ pub enum DataKey {
     /// **Fee basis:** Deducted from the gross coupon (yield), **never** from principal.
     /// **Application point:** [`LiquifactEscrow::settle`] — transferred to treasury after settlement.
     FeePercentage,
+    /// Clone lineage record (template contract address, clone ledger entry, timestamps, sequence).
+    /// **Write-once:** written exactly once at clone time by [`LiquifactEscrow::clone_settled_escrow`].
+    /// Absent ⇒ this escrow was created by [`LiquifactEscrow::init`], not cloned.
+    /// Only present on cloned instances; immutable thereafter.
+    CloneLineage,
 }
 
 pub(crate) struct PerInvestorStorage<'a> {
