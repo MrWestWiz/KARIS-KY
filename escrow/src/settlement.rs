@@ -804,6 +804,14 @@ impl LiquifactEscrow {
             template_escrow.status == 2,
             EscrowError::CloneNotSettled,
         );
+        
+        // Reject cloning if template is paused (templates in paused state cannot be reliably cloned).
+        ensure(
+            &env,
+            !template_client.is_escrow_paused(),
+            EscrowError::CloneNotSettled,
+        );
+        
         ensure(&env, new_amount > 0, EscrowError::CloneAmountNotPositive);
 
         // Require auth from the template admin.
@@ -860,6 +868,18 @@ impl LiquifactEscrow {
 
         // Emit clone event.
         let new_escrow = Self::get_escrow_impl(env.clone());
+        
+        // Write clone lineage record (write-once).
+        let lineage = CloneLineage {
+            template_contract: template_contract.clone(),
+            clone_ledger_index: 1u32, // Simple counter for now; could be enhanced to track multiple clones
+            cloned_at_ledger_timestamp: env.ledger().timestamp(),
+            cloned_at_ledger_sequence: env.ledger().sequence(),
+        };
+        env.storage()
+            .instance()
+            .set(&DataKey::CloneLineage, &lineage);
+        
         EscrowCloned {
             name: symbol_short!("escrow_cl"),
             template_invoice_id: template_escrow.invoice_id.clone(),
@@ -869,10 +889,20 @@ impl LiquifactEscrow {
             yield_bps: template_escrow.yield_bps,
             maturity: template_escrow.maturity,
             new_amount,
+            template_contract: template_contract.clone(),
+            clone_ledger_index: lineage.clone_ledger_index,
+            cloned_at_ledger_timestamp: lineage.cloned_at_ledger_timestamp,
         }
         .publish(&env);
 
         new_escrow
+    }
+
+    /// Read the clone lineage record (if present).
+    pub(crate) fn get_clone_lineage_impl(env: Env) -> Option<CloneLineage> {
+        env.storage()
+            .instance()
+            .get(&DataKey::CloneLineage)
     }
 
     /// SME pulls funded liquidity. Transfers `funded_amount` of the bound funding token

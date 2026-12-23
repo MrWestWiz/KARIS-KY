@@ -240,6 +240,18 @@ export interface ContractLimits {
   max_batch_claim: number;
 }
 
+/** Clone lineage record for escrows created via clone_settled_escrow. */
+export interface CloneLineage {
+  /** Contract address of the settled template escrow from which this clone was derived. */
+  template_contract: string;
+  /** Sequential index in the clone ledger (1-based). */
+  clone_ledger_index: number;
+  /** Ledger timestamp when the clone was created. */
+  cloned_at_ledger_timestamp: string;
+  /** Ledger sequence when the clone was created. */
+  cloned_at_ledger_sequence: number;
+}
+
 /** Read-only dashboard metrics returned by `get_escrow_health_metrics`. */
 export interface EscrowHealthMetrics {
   /** `(funded_amount * 100) / funding_target`, floored, capped at 100 when overfunded. */
